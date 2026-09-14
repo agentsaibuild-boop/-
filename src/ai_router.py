@@ -53,12 +53,93 @@ MODEL_OCR = os.getenv("OCR_MODEL", "") or MODEL_WORKER
 # Upgraded 2026-07-22 from claude-sonnet-4-6 → Opus 4.8 (reasoning verifier).
 MODEL_CONTROLLER = "claude-opus-4-8"
 
+# Muse Spark 1.3 (Meta) — reasoning работник през OpenRouter
+# (https://openrouter.ai/meta/muse-spark-1.3).  1M контекст, vision, $1.25/$4.25
+# за 1M токена.  Не е подразбиращият се работник: DeepSeek остава евтиният
+# генератор, а Muse Spark се избира през DEEPSEEK_MODEL или от страничната лента.
+MODEL_MUSE_SPARK = "meta/muse-spark-1.3"
+
+# Познати OpenRouter работници за UI и бенчмаркове.  Първият е текущият
+# продуктов работник; Muse Spark е новият кандидат (14.09.2026).
+KNOWN_WORKERS: tuple[tuple[str, str], ...] = (
+    ("deepseek/deepseek-chat", "DeepSeek V3"),
+    ("deepseek/deepseek-v4-flash", "DeepSeek V4 Flash"),
+    (MODEL_MUSE_SPARK, "Muse Spark 1.3 (Meta)"),
+    ("anthropic/claude-sonnet-5", "Claude Sonnet 5"),
+)
+
 # ОПЦИОНАЛЕН Claude РАБОТНИК (проба 2026-08-04): DeepSeek V3 има ~8192 таван на
 # изхода → отрязва големи графици и налага под-разбиване на партиди.  Claude дава
 # 128K изход + по-добро следване на инструкции.  Зададен `WORKER_MODEL=claude-…`
 # насочва работника към този модел (висок max_tokens, без отрязване).  Празно =
 # досегашният DeepSeek работник.
 WORKER_MODEL_OVERRIDE = os.getenv("WORKER_MODEL", "").strip()
+
+
+def set_worker_model(model: str) -> str:
+    """Смени работника в движение (UI / бенчмарк).  Връща новия slug."""
+    global MODEL_WORKER
+    MODEL_WORKER = (model or "").strip() or MODEL_WORKER
+    return MODEL_WORKER
+
+
+def is_reasoning_worker(model: str | None = None) -> bool:
+    """Muse Spark (и сходни) пишат разсъждение ПРЕДИ съдържанието.
+
+    Без това health-check с 5 токена и заявка без `reasoning.effort` връщат
+    празен JSON — таванът отива в thinking, а не в отговора.  Измерено при
+    Gemini 3.1 Pro, 2026-07-22; Muse Spark 1.3 е същият клас.
+    """
+    slug = (model if model is not None else MODEL_WORKER) or ""
+    return "muse-spark" in slug.lower()
+
+
+def worker_request_extras(model: str | None = None, *, health: bool = False) -> dict:
+    """`extra_body` за OpenRouter reasoning модели.
+
+    Health ping ползва `minimal`, за да не изяде 5-те токена.  Обикновената
+    заявка чете `WORKER_REASONING_EFFORT` (по подразбиране medium — както в
+    примера на OpenRouter за Muse Spark 1.3).
+    """
+    slug = model if model is not None else MODEL_WORKER
+    if not is_reasoning_worker(slug):
+        return {}
+    if health:
+        effort = "minimal"
+    else:
+        effort = (os.getenv("WORKER_REASONING_EFFORT", "medium").strip()
+                  or "medium")
+    return {"reasoning": {"effort": effort}}
+
+
+def uses_openrouter(base_url: str | None = None) -> bool:
+    url = (base_url if base_url is not None else DEEPSEEK_BASE_URL) or ""
+    return "openrouter.ai" in url.lower()
+
+
+def worker_choices(current: str | None = None,
+                   base_url: str | None = None) -> list[tuple[str, str]]:
+    """Опциите за работника в UI — OpenRouter slug-ове само през OpenRouter.
+
+    Директният DeepSeek API иска `deepseek-chat`, не `deepseek/deepseek-chat`.
+    Muse Spark винаги присъства, за да може да се избере; предупреждението
+    за липсващ OpenRouter е в UI-а.
+    """
+    current = (current if current is not None else MODEL_WORKER) or ""
+    labels = {slug: label for slug, label in KNOWN_WORKERS}
+    if uses_openrouter(base_url):
+        slugs = [slug for slug, _ in KNOWN_WORKERS]
+    else:
+        slugs = [current] if current else []
+        if MODEL_MUSE_SPARK not in slugs:
+            slugs.append(MODEL_MUSE_SPARK)
+    if current and current not in slugs:
+        slugs.insert(0, current)
+    out: list[tuple[str, str]] = []
+    for slug in slugs:
+        label = labels.get(slug) or (slug.split("/")[-1] if "/" in slug else slug)
+        out.append((slug, label))
+    return out
 
 # Таван на изхода, който МОЖЕ да поеме безусловно всеки работник — под него
 # заявката не се отхвърля от нито един доставчик.  Ползва се само като
@@ -129,6 +210,9 @@ PRICING = {
     # Claude-работник опции (проба 2026-08-04).  Sonnet 5 промо $2/$10 до 31.08.
     "claude-sonnet-5": {"input": 2.0 / 1_000_000, "output": 10.0 / 1_000_000},
     "claude-opus-5": {"input": 5.0 / 1_000_000, "output": 25.0 / 1_000_000},
+    # Muse Spark 1.3 (Meta) през OpenRouter — проверено 14.09.2026:
+    # https://openrouter.ai/meta/muse-spark-1.3  ($1.25 / $4.25 за 1M).
+    MODEL_MUSE_SPARK: {"input": 1.25 / 1_000_000, "output": 4.25 / 1_000_000},
 }
 # OCR моделът се задава от .env и цената му не е известна предварително.
 # Без запис тук `_calculate_cost` пада към тарифата на работника и отчита
@@ -399,15 +483,21 @@ class AIRouter:
         Returns:
             Dict with deepseek, anthropic booleans and fallback info.
         """
-        # DeepSeek
+        # DeepSeek / текущият OpenRouter работник
         try:
             client = self._get_deepseek()
-            client.chat.completions.create(
-                model=MODEL_WORKER,
-                messages=[{"role": "user", "content": "ping"}],
-                max_tokens=5,
-                timeout=15,
-            )
+            ping: dict[str, Any] = {
+                "model": MODEL_WORKER,
+                "messages": [{"role": "user", "content": "ping"}],
+                # Reasoning работник изяжда малък таван в thinking — 5 токена
+                # стигат за DeepSeek, не и за Muse Spark.
+                "max_tokens": 64 if is_reasoning_worker() else 5,
+                "timeout": 15,
+            }
+            extras = worker_request_extras(health=True)
+            if extras:
+                ping["extra_body"] = extras
+            client.chat.completions.create(**ping)
             self.deepseek_available = True
         except Exception as exc:
             logger.warning("DeepSeek health check failed: %s", exc)
@@ -703,8 +793,14 @@ class AIRouter:
         """
         client = self._get_deepseek()
         full_messages = [{"role": "system", "content": system_prompt}] + messages
-        base_kwargs = dict(
-            model=MODEL_WORKER, messages=full_messages, temperature=0.3)
+        base_kwargs: dict[str, Any] = dict(
+            model=MODEL_WORKER, messages=full_messages)
+        # Reasoning моделите често отказват temperature ≠ подразбирането.
+        if not is_reasoning_worker():
+            base_kwargs["temperature"] = 0.3
+        extras = worker_request_extras()
+        if extras:
+            base_kwargs["extra_body"] = extras
 
         # СТЪПАЛА НАДОЛУ, в реда на пробване.  Две измерения:
         #
@@ -1439,12 +1535,16 @@ class AIRouter:
             ],
         })
 
-        response = client.chat.completions.create(
+        ocr_kwargs: dict[str, Any] = dict(
             model=MODEL_OCR,
             messages=messages,
             max_tokens=_OCR_MAX_TOKENS,
             timeout=_API_TIMEOUT_SECONDS,
         )
+        extras = worker_request_extras(MODEL_OCR)
+        if extras:
+            ocr_kwargs["extra_body"] = extras
+        response = client.chat.completions.create(**ocr_kwargs)
         text = response.choices[0].message.content or ""
         usage = response.usage
         tokens_in = usage.prompt_tokens if usage else 0
@@ -1659,6 +1759,8 @@ class AIRouter:
             rate = PRICING["claude-opus-5"]
         elif "claude" in m:
             rate = PRICING["claude-opus-5"]
+        elif "muse-spark" in m:
+            rate = PRICING[MODEL_MUSE_SPARK]
         else:
             rate = PRICING.get(model, PRICING[MODEL_WORKER])
         return tokens_in * rate["input"] + tokens_out * rate["output"]

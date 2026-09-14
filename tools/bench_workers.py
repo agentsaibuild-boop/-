@@ -67,6 +67,7 @@ CANDIDATES: tuple[str, ...] = (
     "z-ai/glm-4.7-flash",
     "deepseek/deepseek-v4-flash",
     "deepseek/deepseek-chat",
+    "meta/muse-spark-1.3",
     "anthropic/claude-sonnet-5",
 )
 

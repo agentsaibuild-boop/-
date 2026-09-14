@@ -47,6 +47,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 CANDIDATES = [
     "deepseek/deepseek-chat",              # текущият worker
+    "meta/muse-spark-1.3",                 # Muse Spark 1.3 (Meta)
     "anthropic/claude-sonnet-5",
     "google/gemini-3.1-pro-preview",
 ]
@@ -59,6 +60,7 @@ AB_MAX_TOKENS = 16000
 # `_calculate_cost` търси модела в PRICING.
 MODEL_PRICES: dict[str, dict[str, float]] = {
     "deepseek/deepseek-chat": {"input": 0.20 / 1e6, "output": 0.80 / 1e6},
+    "meta/muse-spark-1.3": {"input": 1.25 / 1e6, "output": 4.25 / 1e6},
     "anthropic/claude-sonnet-5": {"input": 2.00 / 1e6, "output": 10.00 / 1e6},
     "google/gemini-3.1-pro-preview": {"input": 2.00 / 1e6, "output": 12.00 / 1e6},
 }

@@ -635,6 +635,180 @@ def test_cost_deepseek_still_cheap():
 
 
 # ===================================================================
+# Muse Spark 1.3 (Meta) — тарифа, reasoning extras, избор на работник
+# ===================================================================
+#
+# FAILURE означава: Muse Spark ще се брои по DeepSeek тарифа (~$0.70/2M
+# вместо $5.50/2M), health ping с 5 токена ще връща празно, а заявката
+# няма да носи reasoning.effort и JSON-ът ще се отреже в thinking.
+
+def test_cost_muse_spark_not_priced_as_deepseek():
+    from src.ai_router import MODEL_MUSE_SPARK
+
+    r = make_router()
+    c = r._calculate_cost(MODEL_MUSE_SPARK, 1_000_000, 1_000_000)
+    assert abs(c - 5.50) < 0.01, c
+
+
+def test_cost_muse_spark_alias_without_vendor_prefix():
+    r = make_router()
+    c = r._calculate_cost("muse-spark-1.3", 1_000_000, 1_000_000)
+    assert abs(c - 5.50) < 0.01, c
+
+
+def test_known_workers_includes_muse_spark():
+    from src.ai_router import KNOWN_WORKERS, MODEL_MUSE_SPARK
+
+    slugs = [slug for slug, _ in KNOWN_WORKERS]
+    assert MODEL_MUSE_SPARK in slugs
+    labels = {slug: label for slug, label in KNOWN_WORKERS}
+    assert "Meta" in labels[MODEL_MUSE_SPARK]
+
+
+def test_is_reasoning_worker_only_for_muse():
+    from src.ai_router import is_reasoning_worker
+
+    assert is_reasoning_worker("meta/muse-spark-1.3") is True
+    assert is_reasoning_worker("deepseek/deepseek-chat") is False
+    assert is_reasoning_worker("anthropic/claude-sonnet-5") is False
+
+
+def test_worker_request_extras_muse_has_reasoning_effort(monkeypatch):
+    from src.ai_router import worker_request_extras
+
+    monkeypatch.delenv("WORKER_REASONING_EFFORT", raising=False)
+    extras = worker_request_extras("meta/muse-spark-1.3")
+    assert extras == {"reasoning": {"effort": "medium"}}
+
+    health = worker_request_extras("meta/muse-spark-1.3", health=True)
+    assert health == {"reasoning": {"effort": "minimal"}}
+
+    assert worker_request_extras("deepseek/deepseek-chat") == {}
+
+
+def test_worker_request_extras_respects_env_effort(monkeypatch):
+    from src.ai_router import worker_request_extras
+
+    monkeypatch.setenv("WORKER_REASONING_EFFORT", "low")
+    extras = worker_request_extras("meta/muse-spark-1.3")
+    assert extras["reasoning"]["effort"] == "low"
+
+
+def test_set_worker_model_switches_global(monkeypatch):
+    import src.ai_router as router_mod
+    from src.ai_router import MODEL_MUSE_SPARK, set_worker_model
+
+    original = router_mod.MODEL_WORKER
+    monkeypatch.setattr(router_mod, "MODEL_WORKER", original)
+    try:
+        assert set_worker_model(MODEL_MUSE_SPARK) == MODEL_MUSE_SPARK
+        assert router_mod.MODEL_WORKER == MODEL_MUSE_SPARK
+    finally:
+        router_mod.MODEL_WORKER = original
+
+
+def test_chat_deepseek_sends_reasoning_extra_body_for_muse(monkeypatch):
+    """Заявка към Muse Spark носи reasoning.effort и БЕЗ temperature."""
+    from unittest.mock import MagicMock
+
+    import src.ai_router as router_mod
+    from src.ai_router import AIRouter, MODEL_MUSE_SPARK
+
+    original = router_mod.MODEL_WORKER
+    monkeypatch.setattr(router_mod, "MODEL_WORKER", MODEL_MUSE_SPARK)
+
+    seen: list[dict] = []
+
+    class _Client:
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**kwargs):
+                    seen.append(kwargs)
+                    return MagicMock(
+                        choices=[MagicMock(
+                            message=MagicMock(content='{"ok": true}'),
+                            finish_reason="stop",
+                        )],
+                        usage=MagicMock(prompt_tokens=10, completion_tokens=4),
+                    )
+
+    r = AIRouter()
+    r._deepseek_client = _Client()
+    out = r._chat_deepseek(
+        [{"role": "user", "content": "x"}], "s" * 200, max_tokens=64)
+
+    assert out["content"] == '{"ok": true}'
+    assert seen, "заявката не стигна до клиента"
+    kw = seen[0]
+    assert kw["model"] == MODEL_MUSE_SPARK
+    assert kw.get("extra_body") == {"reasoning": {"effort": "medium"}}
+    assert "temperature" not in kw
+    router_mod.MODEL_WORKER = original
+
+
+def test_health_check_uses_reasoning_ping_for_muse(monkeypatch):
+    from unittest.mock import MagicMock
+
+    import src.ai_router as router_mod
+    from src.ai_router import AIRouter, MODEL_MUSE_SPARK
+
+    original = router_mod.MODEL_WORKER
+    monkeypatch.setattr(router_mod, "MODEL_WORKER", MODEL_MUSE_SPARK)
+    seen: list[dict] = []
+
+    class _Chat:
+        @staticmethod
+        def create(**kwargs):
+            seen.append(kwargs)
+            return MagicMock()
+
+    r = AIRouter()
+    client = MagicMock()
+    client.chat.completions.create = _Chat.create
+    r._deepseek_client = client
+    r._anthropic_key = ""
+    monkeypatch.setattr(r, "_get_anthropic", MagicMock(side_effect=RuntimeError("no")))
+    r.check_health()
+
+    assert seen, "health ping не стигна до работника"
+    ping = seen[0]
+    assert ping["max_tokens"] == 64
+    assert ping.get("extra_body") == {"reasoning": {"effort": "minimal"}}
+    router_mod.MODEL_WORKER = original
+
+
+def test_uses_openrouter_detects_gateway():
+    from src.ai_router import uses_openrouter
+
+    assert uses_openrouter("https://openrouter.ai/api/v1") is True
+    assert uses_openrouter("https://api.deepseek.com") is False
+
+
+def test_worker_choices_native_deepseek_keeps_unprefixed_slug():
+    """Директният DeepSeek API не бива да получи `deepseek/deepseek-chat`."""
+    from src.ai_router import MODEL_MUSE_SPARK, worker_choices
+
+    pairs = worker_choices("deepseek-chat", "https://api.deepseek.com")
+    slugs = [s for s, _ in pairs]
+    assert slugs[0] == "deepseek-chat"
+    assert "deepseek/deepseek-chat" not in slugs
+    assert MODEL_MUSE_SPARK in slugs
+
+
+def test_worker_choices_openrouter_lists_muse_and_deepseek():
+    from src.ai_router import MODEL_MUSE_SPARK, worker_choices
+
+    pairs = worker_choices("deepseek/deepseek-chat",
+                           "https://openrouter.ai/api/v1")
+    slugs = [s for s, _ in pairs]
+    labels = {s: lab for s, lab in pairs}
+    assert "deepseek/deepseek-chat" in slugs
+    assert MODEL_MUSE_SPARK in slugs
+    assert "Meta" in labels[MODEL_MUSE_SPARK]
+
+
+# ===================================================================
 # Работникът се изключва за сесията само при СИСТЕМНА засечка —
 # по ВСИЧКИ пътища, не само по генериращия (одит 17.08.2026)
 # ===================================================================
