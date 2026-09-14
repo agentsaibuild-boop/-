@@ -58,6 +58,7 @@ CANDIDATES: tuple[str, ...] = (
     "openai/gpt-5-mini",
     "openai/gpt-5.6-luna",
     "google/gemini-3.6-flash",
+    "meta/muse-spark-1.3",
     "x-ai/grok-4.3",
     "anthropic/claude-sonnet-5",
 )

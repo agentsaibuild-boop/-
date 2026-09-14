@@ -17,7 +17,15 @@ from dotenv import load_dotenv
 
 from src.ai_disclosure import CHAT_DISCLOSURE_BG
 from src.ai_processor import AIProcessor
-from src.ai_router import AIRouter, MODEL_CONTROLLER, MODEL_WORKER
+from src.ai_router import (
+    AIRouter,
+    DEEPSEEK_BASE_URL,
+    MODEL_CONTROLLER,
+    MODEL_WORKER,
+    set_worker_model,
+    uses_openrouter,
+    worker_choices,
+)
 from src.chat_handler import ChatHandler
 from src.file_manager import SUPPORTED_EXTENSIONS, FileManager
 from src.gantt_chart import get_schedule_stats
@@ -665,10 +673,36 @@ with st.sidebar:
     an_status = "\U0001f7e2 Работи" if ai_health.get("anthropic") else "\U0001f534 Недостъпен"
     # Показвай РЕАЛНИЯ работник (одит 2026-08): при DEEPSEEK_MODEL=anthropic/
     # claude-sonnet-5 работникът е Sonnet през OpenRouter, не DeepSeek.
-    from src.ai_router import MODEL_WORKER as _WM
-    _worker_label = _WM.split("/")[-1] if "/" in _WM else _WM
+    from src import ai_router as _router_mod
+    _WM = _router_mod.MODEL_WORKER
+    _choice_pairs = worker_choices(_WM, DEEPSEEK_BASE_URL)
+    _options = [slug for slug, _ in _choice_pairs]
+    _labels = {slug: label for slug, label in _choice_pairs}
+    _idx = _options.index(_WM) if _WM in _options else 0
+    _chosen = st.selectbox(
+        "Работник",
+        _options,
+        index=_idx,
+        format_func=lambda slug: _labels.get(slug, slug),
+        key="worker_model_select",
+        help="Muse Spark 1.3 (Meta) върви през OpenRouter. "
+             "DeepSeek остава евтиният подразбиращ се работник.",
+    )
+    if _chosen != _WM:
+        set_worker_model(_chosen)
+        router.worker_is_claude = (
+            _router_mod.WORKER_MODEL_OVERRIDE.startswith("claude")
+            or "claude" in _chosen.lower()
+        )
+        st.rerun()
+    _worker_label = _labels.get(_chosen, _chosen.split("/")[-1] if "/" in _chosen else _chosen)
     st.caption(f"Работник ({_worker_label}): {ds_status}")
     st.caption(f"Anthropic (контрольор): {an_status}")
+    if "muse-spark" in _chosen.lower() and not uses_openrouter(DEEPSEEK_BASE_URL):
+        st.warning(
+            "Muse Spark 1.3 изисква OpenRouter. "
+            "В .env задай `DEEPSEEK_BASE_URL=https://openrouter.ai/api/v1`."
+        )
 
     if ai_health.get("fallback_active"):
         src = ai_health.get("fallback_source", "")
