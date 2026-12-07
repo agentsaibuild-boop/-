@@ -1,0 +1,23 @@
+{
+ "git_commit": "1555b94",
+ "git_dirty": false,
+ "config_hashes": {
+  "config/tech_chains.json": "3773d1a0bef6b431",
+  "config/resource_capacity.json": "29f02e51009b3171",
+  "config/productivities.json": "2e21fc320ca85cd5"
+ },
+ "code_hashes": {
+  "src/ai_processor.py": "59bbf5c34fcfb3a1",
+  "src/work_package.py": "0e7acccdf7b7680c",
+  "src/schedule_builder.py": "e64634caabff75ff",
+  "src/schedule_diagnostics.py": "5cb1a5c871063770",
+  "src/duration_calculator.py": "aa2b8ad9bcfd1684",
+  "src/export_xml.py": "2ee28e2a5ef807e1"
+ },
+ "model": "deepseek/deepseek-v4-flash",
+ "provider_base_url": "https://openrouter.ai/api/v1",
+ "controller": "claude-opus-4-8",
+ "max_tokens": 48000,
+ "timestamp": "2026-08-18T09:10:14+00:00",
+ "manifest_id": "d64bfa14dafc"
+}

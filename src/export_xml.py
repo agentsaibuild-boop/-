@@ -48,7 +48,11 @@ def _working_day_to_date(start_dt: datetime, day_index: int, calendar_type: str)
     Returns:
         Календарната дата на този работен ден.
     """
-    steps = max(int(day_index), 1) - 1
+    # Ден 0 е ЗАКОНЕН индекс: денят ПРЕДИ да тръгне срокът.  При инженеринг
+    # срокът за проектиране тече „от датата, СЛЕДВАЩА“ получаването на
+    # възлагателното писмо, тоест писмото е нулева точка.  Клампът до 1 го
+    # слагаше върху ден 1 и графикът губеше един ден в самото начало.
+    steps = max(int(day_index), 0) - 1
 
     if calendar_type != "5-day":
         return start_dt + timedelta(days=steps)
@@ -71,7 +75,12 @@ NAMESPACE = "http://schemas.microsoft.com/project"
 MINUTES_PER_DAY = 480           # 8h × 60 = 480 min/working day
 LINK_LAG_FACTOR = 10            # LinkLag unit = tenths of minutes (480 × 10 = 4800/day)
 
-# Custom field IDs (verified against MS Project)
+# Custom field IDs — СВЕРЕНИ с `FieldNameToFieldConstant` на самия MS Project
+# (11.09.2026).  Кодът допускаше, че номерата вървят през 3; това е вярно САМО
+# за Text1–Text6 и Number1.  Оттам нататък стъпката е 1, а Text11 и Number6
+# са съвсем другаде.  Заради грешните номера пространствените полета (улица,
+# възли, пикетаж, запис) се пишеха в НЕСЪЩЕСТВУВАЩИ полета и MS Project ги
+# пренебрегваше мълчаливо — проверимо само при отваряне, не в XML-а.
 FIELD_ID_TEXT1 = "188743731"    # Text1 = DN
 FIELD_ID_TEXT2 = "188743734"    # Text2 = Мярка
 FIELD_ID_TEXT3 = "188743737"    # Text3 = Екип
@@ -91,12 +100,25 @@ FIELD_ID_TEXT5 = "188743743"    # Text5 = Източник (КСС)
 # еталон това още е сериозно under-segmentation" — но преди това изобщо не се
 # виждаше КАК е сегментирано, защото полетата не излизаха от пакета.
 FIELD_ID_TEXT6 = "188743746"    # Text6 = Участък (ID)
-FIELD_ID_TEXT7 = "188743749"    # Text7 = Улица
-FIELD_ID_TEXT8 = "188743752"    # Text8 = От възел
-FIELD_ID_TEXT9 = "188743755"    # Text9 = До възел
-FIELD_ID_TEXT10 = "188743758"   # Text10 = Запис (ID)
-FIELD_ID_NUMBER2 = "188743770"  # Number2 = Пикетаж от
-FIELD_ID_NUMBER3 = "188743773"  # Number3 = Пикетаж до
+FIELD_ID_TEXT7 = "188743747"    # Text7 = Улица
+FIELD_ID_TEXT8 = "188743748"    # Text8 = От възел
+FIELD_ID_TEXT9 = "188743749"    # Text9 = До възел
+FIELD_ID_TEXT10 = "188743750"   # Text10 = Запис (ID)
+FIELD_ID_NUMBER2 = "188743768"  # Number2 = Пикетаж от
+FIELD_ID_NUMBER3 = "188743769"  # Number3 = Пикетаж до
+
+# Тръжният график се брои в ДНИ ОТ ДЕН 1, не в дати: възложителят не знае
+# кога ще подпише договора, а срокът тече от възлагателното писмо.  Колоните
+# „Начало"/„Край" на MS Project са дати и не могат да се сменят — затова
+# дните живеят в собствени полета, които влизат в отпечатваната таблица.
+FIELD_ID_NUMBER4 = "188743770"  # Number4 = Начало (ден)
+FIELD_ID_NUMBER5 = "188743771"  # Number5 = Край (ден)
+FIELD_ID_NUMBER6 = "188743982"  # Number6 = Срок (дни)
+# Ресурсите БЕЗ скоби с проценти.  Вграденото поле „Resource Names" показва
+# „Пътен работник[300%]", защото скобата Е стойността на Units.  Моделът иска
+# истинската бройка, а отпечатаната колона иска чисто име — затова са две
+# различни неща и това тук е второто.
+FIELD_ID_TEXT11 = "188743997"   # Text11 = Ресурси
 
 #: Поле → (ключ в задачата, псевдоним в MS Project).  Държи дефиницията и
 #: стойността на едно място, за да не се разминат както Text2 („Мярка" беше
@@ -310,6 +332,17 @@ def _build_extended_attributes(root: ET.Element) -> None:
     ET.SubElement(attr4, "Alias").text = "\u0415\u043a\u0438\u043f"  # Екип
 
 
+    for _fid, _fname, _alias in (
+            (FIELD_ID_NUMBER4, "Number4", "Начало (ден)"),
+            (FIELD_ID_NUMBER5, "Number5", "Край (ден)"),
+            (FIELD_ID_NUMBER6, "Number6", "Срок (дни)"),
+            (FIELD_ID_TEXT11, "Text11", "Ресурси"),
+    ):
+        _a = ET.SubElement(ext_attrs, "ExtendedAttribute")
+        ET.SubElement(_a, "FieldID").text = _fid
+        ET.SubElement(_a, "FieldName").text = _fname
+        ET.SubElement(_a, "Alias").text = _alias
+
     _add_source_field_definition(ext_attrs)
 
 
@@ -484,7 +517,11 @@ def _build_tasks(
         # Затова закръгляме НАГОРЕ до цял ден и извеждаме end_day от него, за да
         # съвпаднат Start/Finish/Duration.  `_duration_days` (по-долу) е чист
         # инвариант, който валидаторът също проверява.
-        start_day = int(task.get("start_day", 1) or 1)
+        # `or 1` чете ден 0 като липсваща стойност — а нулата е ЗАКОНЕН
+        # ден: денят преди да тръгне срокът.  Затова липсва се проверява
+        # изрично, вместо с истинност.
+        _sd = task.get("start_day", 1)
+        start_day = int(1 if _sd is None else _sd)
         raw_duration = task.get("duration", 0) or 0
         # Обобщаваща задача с нулева продължителност НЕ е milestone — иначе
         # цялата WBS структура влиза в MS Project като поредица от ромбчета.
@@ -541,6 +578,11 @@ def _build_tasks(
 
         # Milestone (0 duration)
         ET.SubElement(task_elem, "Milestone").text = "1" if is_milestone else "0"
+
+        # Без това MS Project смята продължителността за ПРИБЛИЗИТЕЛНА и я
+        # печата с въпросителна („5 days?").  Стойностите тук са изчислени,
+        # не предположени, затова въпросителната е просто невярна.
+        ET.SubElement(task_elem, "Estimated").text = "0"
 
         # Critical path
         ET.SubElement(task_elem, "Critical").text = (
@@ -647,6 +689,37 @@ def _add_task_custom_fields(task_elem: ET.Element, task: dict) -> None:
         ET.SubElement(ea, "FieldID").text = FIELD_ID_TEXT2
         ET.SubElement(ea, "Value").text = str(unit)
 
+    # Дните от ден 1 и чистият списък с ресурси — това са колоните, които
+    # влизат в отпечатваната таблица.
+    # ДОГОВОРНИЯТ ден има предимство пред вътрешния.  Вътрешните дни движат
+    # датите и зависимостите и затова броят и периодите ИЗВЪН срока
+    # (съгласуване, разрешение за строеж).  Колоната „Начало (ден)" обаче
+    # трябва да брои само ДОГОВОРНИТЕ дни — иначе краят излиза 298 вместо
+    # обявените 240 и графикът си противоречи с офертата.
+    _sd = task.get("contract_start_day", task.get("start_day"))
+    _ed = task.get("contract_end_day", task.get("end_day"))
+    _dur = task.get("contract_duration", task.get("duration"))
+    for _fid, _val in ((FIELD_ID_NUMBER4, _sd), (FIELD_ID_NUMBER5, _ed),
+                       (FIELD_ID_NUMBER6, _dur)):
+        if _val is not None:
+            _ea = ET.SubElement(task_elem, "ExtendedAttribute")
+            ET.SubElement(_ea, "FieldID").text = _fid
+            ET.SubElement(_ea, "Value").text = f"{float(_val):g}"
+
+    _чисти = [n for n in (task.get("resources") or [])]
+    if _чисти:
+        _ea = ET.SubElement(task_elem, "ExtendedAttribute")
+        ET.SubElement(_ea, "FieldID").text = FIELD_ID_TEXT11
+        ET.SubElement(_ea, "Value").text = ", ".join(_чисти)
+
+    # Notes = съставът на реда С ДУМИ.  Бройката на назначението живее
+    # единствено в `Units`, а `Units` × 100 Е скобата „[400%]" в колоната
+    # „Ресурси", която инженерът отхвърли.  Затова назначенията остават на
+    # 100 %, а колко са ги записваме тук — четимо, без да чупим колоната.
+    notes = task.get("notes")
+    if notes:
+        ET.SubElement(task_elem, "Notes").text = str(notes)
+
     # Text4 = вътрешното ID — без него round-trip не може да свърже задачите
     task_id = task.get("id")
     if task_id:
@@ -680,20 +753,27 @@ def _add_task_custom_fields(task_elem: ET.Element, task: dict) -> None:
         ET.SubElement(ea, "Value").text = team
 
 
-# MSPDI PredecessorLink/Type — стойностите са фиксирани от схемата:
-#   0 = Finish-to-Finish, 1 = Finish-to-Start,
-#   2 = Start-to-Start,   3 = Start-to-Finish
+# MSPDI PredecessorLink/Type — стойностите са фиксирани от схемата и са
+# ЕДНАКВИ в MSPDI XML и в обектния модел на MS Project (PjTaskLinkType):
+#   0 = Finish-to-Finish   1 = Finish-to-Start
+#   2 = Start-to-Finish    3 = Start-to-Start
 #
-# Одит 2026-07-23 (round-trip): SS и SF бяха РАЗМЕНЕНИ — SS се записваше
-# като 3 (SF) и обратно.  Тоест всяка SS връзка (урок #15: изкоп SS+1d
-# полагане — най-често срещаната след FS) влизаше в MS Project като
-# Start-to-Finish, което е безсмислено технологично, и Project пренареждаше
-# графика по нея.  Хванато чак когато XML-ът беше прочетен обратно.
+# https://learn.microsoft.com/en-us/office-project/xml-data-interchange/
+#     type-element-multiple-parents
+# https://learn.microsoft.com/en-us/office/vba/api/project.pjtasklinktype
+#
+# ИСТОРИЯ НА ГРЕШКАТА.  Одит 2026-07-23 „поправи" SS и SF, като ги размени
+# В ГРЕШНАТА ПОСОКА: SS→2, SF→3.  Онази проверка беше ROUND-TRIP — записва се
+# код и се чете същият — а `import_xml` носеше огледално сгрешена карта.
+# Две огледални грешки се съгласуват помежду си и round-trip минава, каквото
+# и да значат кодовете.  Семантика се мери по ДАТИТЕ или се чете от схемата,
+# не по round-trip.  Следствието: всяка SS връзка влизаше в MS Project като
+# Start-to-Finish — безсмислена технологично — и Project пренареждаше по нея.
 _DEPENDENCY_TYPE_MAP = {
     "FF": "0",
     "FS": "1",  # default
-    "SS": "2",
-    "SF": "3",
+    "SF": "2",
+    "SS": "3",
 }
 
 
@@ -721,7 +801,7 @@ def _add_predecessor_links(
             lag_days = int(dep.get("lag") or dep.get("lag_days") or 0)
         else:
             # Анотиран низ „D01 (SS+20)" → ID + тип/лаг (иначе тези на задачата).
-            from src.schedule_builder import parse_dependency_token
+            from src.schedule_primitives import parse_dependency_token
             base, a_type, a_lag = parse_dependency_token(dep)
             dep_id = base
             dep_type_str = (a_type or task.get("dependency_type") or "FS").upper()
@@ -771,6 +851,7 @@ def _build_resources(
     ET.SubElement(empty_res, "ID").text = "0"
     ET.SubElement(empty_res, "Name").text = ""
 
+    материали = _material_names(flat_tasks)
     resource_map: dict[str, int] = {}
     res_uid = 1
 
@@ -784,12 +865,25 @@ def _build_resources(
             ET.SubElement(res, "UID").text = str(res_uid)
             ET.SubElement(res, "ID").text = str(res_uid)
             ET.SubElement(res, "Name").text = name
-            ET.SubElement(res, "Type").text = "1"  # Work resource
+            материал = name in материали
+            # MSPDI: 0 = Material, 1 = Work, 2 = Cost.  Образецът иска графикът
+            # да съдържа „човешки, технически и материални“ ресурси — материалът
+            # е РЕСУРС на дейността, не бележка под нея.
+            ET.SubElement(res, "Type").text = "0" if материал else "1"
+            # Ресурсът трябва да носи КАЛЕНДАРА НА ПРОЕКТА.  Без CalendarUID
+            # MS Project му дава Standard (петдневен) и разтяга всяка задача с
+            # ресурс през уикендите — измерено: 71 от 909 задачи излизаха с два
+            # и три дни вместо един, и „Срок" се разминаваше с „Начало (ден)".
+            # Понеже се работи 7/7, това е задължително навсякъде.
+            if not материал:                      # материалът няма календар
+                ET.SubElement(res, "CalendarUID").text = "1"
             # MaxUnits е НАЛИЧНОСТТА (1.0 = един брой).  Без нея MS Project
             # приема неограничен ресурс и не показва претоварване — точно
             # затова одитът намери един багер на 16 едновременни задачи.
             # 100% в MSPDI се пише като 1.0 на единица.
-            ET.SubElement(res, "MaxUnits").text = f"{_resource_capacity(name):.1f}"
+            if not материал:                      # нито наличност в бройки
+                ET.SubElement(res, "MaxUnits").text = (
+                    f"{_resource_capacity(name):.1f}")
 
             res_uid += 1
 
@@ -802,9 +896,9 @@ def _resource_capacity(name: str) -> float:
     Ако XML-ът обявява друга наличност от тази, с която е сметнат графикът,
     MS Project ще покаже претоварване там, където ние сме изравнили.
     """
-    from src.schedule_builder import _load_resource_capacity
+    from src.schedule_primitives import load_resource_capacity
 
-    config = _load_resource_capacity()
+    config = load_resource_capacity()
     table = config.get("capacity") or {}
     return float(table.get(name, config.get("default", 1)))
 
@@ -820,10 +914,37 @@ def _resource_names(task: dict) -> list[str]:
         name = str(raw).strip()
         if name and name != "\u2014" and name not in names:
             names.append(name)
+    # \u0415\u0442\u0438\u043a\u0435\u0442\u044a\u0442 \u043d\u0430 \u0444\u0440\u043e\u043d\u0442\u0430 \u043f\u043e \u043f\u043e\u0434\u0440\u0430\u0437\u0431\u0438\u0440\u0430\u043d\u0435 \u0415 \u0440\u0435\u0441\u0443\u0440\u0441: \u043f\u0440\u0438 \u0412\u0438\u041a \u043e\u0431\u0435\u043a\u0442\u0438\u0442\u0435 \u0444\u0440\u043e\u043d\u0442\u043e\u0432\u0435\u0442\u0435
+    # (`\u0424\u0440\u043e\u043d\u0442 1\u20264`) \u043d\u043e\u0441\u044f\u0442 \u043e\u0431\u044f\u0432\u0435\u043d\u0430 \u043d\u0430\u043b\u0438\u0447\u043d\u043e\u0441\u0442 \u0438 \u0420\u0415\u0410\u041b\u041d\u041e \u043e\u0433\u0440\u0430\u043d\u0438\u0447\u0430\u0432\u0430\u0442 \u043a\u043e\u043b\u043a\u043e \u0440\u0430\u0431\u043e\u0442\u0430
+    # \u0432\u044a\u0440\u0432\u0438 \u0435\u0434\u043d\u043e\u0432\u0440\u0435\u043c\u0435\u043d\u043d\u043e.
+    #
+    # \u041d\u043e \u043a\u043e\u0433\u0430\u0442\u043e \u0437\u0430\u0434\u0430\u0447\u0430\u0442\u0430 \u0432\u0435\u0447\u0435 \u043d\u043e\u0441\u0438 \u0438\u0441\u0442\u0438\u043d\u0441\u043a\u0438 \u0441\u044a\u0441\u0442\u0430\u0432 \u043f\u043e \u0431\u0440\u043e\u0439\u043a\u0438, \u0435\u0442\u0438\u043a\u0435\u0442\u044a\u0442 \u0441\u0430\u043c\u043e \u0441\u0435
+    # \u0443\u0434\u0432\u043e\u044f\u0432\u0430 \u2014 \u0444\u0440\u043e\u043d\u0442\u044a\u0442 \u0441\u0435 \u043f\u0438\u0448\u0435 \u0438 \u0432 \u043f\u043e\u043b\u0435 Text3 (\u201e\u0415\u043a\u0438\u043f"), \u0430 \u043a\u0430\u0442\u043e \u0440\u0430\u0431\u043e\u0442\u0435\u043d \u0440\u0435\u0441\u0443\u0440\u0441
+    # \u043d\u0430\u0442\u0440\u0443\u043f\u0432\u0430 \u0424\u0418\u041a\u0422\u0418\u0412\u0415\u041d Work \u0438 \u043f\u043e\u0434\u0443\u0432\u0430 \u0434\u0438\u0430\u0433\u0440\u0430\u043c\u0438\u0442\u0435 \u0438 \u043e\u0442\u0447\u0435\u0442\u0438\u0442\u0435 \u0437\u0430 \u0442\u0440\u0443\u0434.  \u0422\u043e\u0433\u0430\u0432\u0430
+    # \u0433\u0440\u0430\u0444\u0438\u043a\u044a\u0442 \u0433\u043e \u0438\u0437\u043a\u043b\u044e\u0447\u0432\u0430 \u0438\u0437\u0440\u0438\u0447\u043d\u043e \u0441 `team_as_resource=False`
+    # (\u043e\u0434\u0438\u0442 11.09.2026: 180 \u0442\u0430\u043a\u0438\u0432\u0430 \u043d\u0430\u0437\u043d\u0430\u0447\u0435\u043d\u0438\u044f \u043f\u0440\u0438 \u041b\u043e\u043c).
     team = str(task.get("team") or "").strip()
-    if team and team != "\u2014" and team not in names:
+    if (team and team != "\u2014" and team not in names
+            and task.get("team_as_resource") is not False):
         names.append(team)
+    # \u041c\u0430\u0442\u0435\u0440\u0438\u0430\u043b\u0438\u0442\u0435 \u0441\u0430 \u0420\u0415\u0421\u0423\u0420\u0421 \u043d\u0430 \u0434\u0435\u0439\u043d\u043e\u0441\u0442\u0442\u0430, \u043d\u0435 \u0431\u0435\u043b\u0435\u0436\u043a\u0430 \u043f\u043e\u0434 \u043d\u0435\u044f: \u043e\u0431\u0440\u0430\u0437\u0435\u0446\u044a\u0442 \u0438\u0441\u043a\u0430
+    # \u0433\u0440\u0430\u0444\u0438\u043a\u044a\u0442 \u0434\u0430 \u0441\u044a\u0434\u044a\u0440\u0436\u0430 \u201e\u0447\u043e\u0432\u0435\u0448\u043a\u0438, \u0442\u0435\u0445\u043d\u0438\u0447\u0435\u0441\u043a\u0438 \u0438 \u043c\u0430\u0442\u0435\u0440\u0438\u0430\u043b\u043d\u0438\u201c \u0440\u0435\u0441\u0443\u0440\u0441\u0438.
+    for raw in task.get("materials") or []:
+        name = str(raw).strip()
+        if name and name not in names:
+            names.append(name)
     return names
+
+
+def _material_names(flat_tasks: list[dict]) -> set[str]:
+    """\u0418\u043c\u0435\u043d\u0430\u0442\u0430, \u043a\u043e\u0438\u0442\u043e \u0441\u0430 \u041c\u0410\u0422\u0415\u0420\u0418\u0410\u041b \u2014 \u043f\u0438\u0448\u0430\u0442 \u0441\u0435 \u0441 Type=0, \u0431\u0435\u0437 \u043a\u0430\u043b\u0435\u043d\u0434\u0430\u0440 \u0438 MaxUnits."""
+    out: set[str] = set()
+    for task in flat_tasks:
+        for raw in task.get("materials") or []:
+            name = str(raw).strip()
+            if name:
+                out.add(name)
+    return out
 
 
 def _build_assignments(
@@ -834,6 +955,7 @@ def _build_assignments(
 ) -> None:
     """Build the Assignments section (task↔resource links)."""
     assignments_elem = ET.SubElement(root, "Assignments")
+    материали_имена = _material_names(flat_tasks)
     asn_uid = 1
 
     # Същото определение като в `_build_tasks`: родител е и този, посочен през
@@ -866,6 +988,19 @@ def _build_assignments(
             ET.SubElement(asn, "UID").text = str(asn_uid)
             ET.SubElement(asn, "TaskUID").text = str(task_uid)
             ET.SubElement(asn, "ResourceUID").text = str(res_uid)
+            # Units и Work ИЗРИЧНО.  Назначение без тях се чете от проверяващия
+            # като „неопределено" и всяка сметка за натовареност става на око.
+            # Units = 1.0 (100 %) държи колоната „Ресурси" чиста — бройката е
+            # в MaxUnits на ресурса и с думи в бележката на задачата.
+            units = float((task.get("resource_units") or {}).get(name, 1.0))
+            ET.SubElement(asn, "Units").text = f"{units:.2f}"
+            if name not in материали_имена:       # материалът не носи труд
+                try:
+                    дни = float(task.get("duration") or 0)
+                except (TypeError, ValueError):
+                    дни = 0.0
+                hours = дни * (MINUTES_PER_DAY / 60) * units
+                ET.SubElement(asn, "Work").text = f"PT{hours:.0f}H0M0S"
 
             asn_uid += 1
 
@@ -928,7 +1063,8 @@ def _compute_rollup(
             children[parent].append(tid)
 
     def own_span(task: dict) -> tuple[int, int]:
-        start = int(task.get("start_day", 1) or 1)
+        _sd = task.get("start_day", 1)
+        start = int(1 if _sd is None else _sd)
         duration = task.get("duration", 0) or 0
         if duration <= 0:
             return start, start

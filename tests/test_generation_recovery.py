@@ -89,7 +89,12 @@ def test_incomplete_and_colliding_output_becomes_exportable():
     assert result["validation"]["valid"] is True
     assert result["status"] == "approved"
     assert result["exportable"] is True
-    assert result["export_blockers"] == []
+    # Тестът изолира ПОКРИТИЕТО и сблъсъците.  Тръжният регистър (08.09.2026)
+    # тук няма нито документи, нито обхват — и честно го казва; неговите
+    # блокери се проверяват в `test_tender_requirements` и `test_export_policy`.
+    свои = [b for b in result["export_blockers"]
+            if "тръжн" not in b and "документац" not in b]
+    assert свои == []
 
     # 4. Ремонтите са ДОКЛАДВАНИ, не тихи.
     assert result["repair_rounds"] >= 1

@@ -213,8 +213,27 @@ def main() -> int:
     router = _ScriptedRouter(allocation)
     ai = AIProcessor(router=router)
 
+    # ТРЪЖНИЯТ ГЕЙТ И ТУК (08.09.2026).  Смисълът на този прогон е поправките
+    # да се мерят БЕЗПЛАТНО, преди да се харчат кредити; ако регистърът на
+    # изискванията върви само в приложението, той пак ще се проверява
+    # най-скъпо и най-късно.
+    from src.file_manager import FileManager
+    from src.tender_intake import format_intake_report, scan_documents
+
+    intake = scan_documents(project)
+    all_text = ""
+    if (project / "converted").is_dir():
+        fm = FileManager(str(project))
+        all_text = fm.get_all_text()
+
+    print("\n--- обхват на документацията ---")
+    for line in format_intake_report(intake):
+        if line.strip():
+            print(f"  {line}")
+
     result = ai.generate_schedule_packaged(
-        {"analysis": args.analysis}, boq_index, num_teams=args.teams)
+        {"analysis": args.analysis}, boq_index, num_teams=args.teams,
+        all_text=all_text, intake=intake)
 
     status = result.get("status")
     # Външният слой връща графика в `schedule.tasks`; вътрешният — в `tasks`.
@@ -238,6 +257,18 @@ def main() -> int:
             print(f"  {'ок ' if value else 'НЕ '} {key}")
     print(f"  проследимост до КСС: {flags['source_ref_resolvable_pct']}%")
     print(f"\nЧИСТ: {is_clean(flags)}")
+
+    tender = result.get("tender_report") or {}
+    if tender:
+        from src.tender_requirements import ПОКРИТО
+        покрити = sum(1 for v in tender.get("verdicts", [])
+                      if v.get("verdict") == ПОКРИТО)
+        print(f"\n--- тръжни изисквания ---")
+        print(f"  покрити: {покрити}   блокиращи: {len(tender.get('blocking') or [])}"
+              f"   за човек: {len(tender.get('warnings') or [])}")
+        for item in (tender.get("blocking") or [])[:10]:
+            print(f"  НЕ  {item.get('title')} — {item.get('verdict')}: "
+                  f"{item.get('detail', '')}")
 
     timing = duration_report(tasks)
     print(f"срок: {timing['total_days']} дни, критичен път "

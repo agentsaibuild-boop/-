@@ -1185,6 +1185,8 @@ class AIProcessor:
         progress_callback: Any | None = None,
         feedback: str = "",
         declared_spatial_source: str = "",
+        all_text: str = "",
+        intake: Any = None,
     ) -> dict:
         """Пакетната генерация, приведена към СТАНДАРТНИЯ резултат на pipeline-а.
 
@@ -1240,12 +1242,15 @@ class AIProcessor:
         else:
             status = "approved"
 
-        export = self._export_decision(status, validation, {}, {}, citation_report)
+        tender = self.tender_report(all_text, tasks, intake)
+        export = self._export_decision(status, validation, {}, {}, citation_report,
+                                       tender)
         if blockers:
             export = {"exportable": False, "policy": export["policy"],
                       "blockers": blockers + export.get("blockers", [])}
 
         return {
+            "tender_report": tender,
             "status": status,
             "ai_status": status,
             "packaged": True,
@@ -1291,6 +1296,7 @@ class AIProcessor:
         boq_index: list | None = None,
         scope_note: str = "",
         skip_correction: bool = False,
+        intake: Any = None,
     ) -> dict:
         """Generate a schedule via worker, then verify via controller.
 
@@ -1784,12 +1790,16 @@ class AIProcessor:
         # Одит v5, точка 5: използва се ФИНАЛНИЯТ duration report (след
         # correction и повторното изчисление), не отчетът отпреди корекцията.
         final_duration_report = correction_report.get("duration_report") or duration_report
+        tender = self.tender_report(
+            all_text, self._tasks_from(verified_schedule), intake)
         export = self._export_decision(status, validation, correction_report,
-                                       final_duration_report, citation_report)
+                                       final_duration_report, citation_report,
+                                       tender)
 
         return {
             "status": status,
             "ai_status": cycle_result["status"],
+            "tender_report": tender,
             "exportable": export["exportable"],
             "export_blockers": export["blockers"],
             "export_policy": export["policy"],
@@ -1891,6 +1901,7 @@ class AIProcessor:
         num_teams: int = 1,
         extra_locations: list[str] | None = None,
         sequence_constraints: dict | None = None,
+        intake: Any = None,
     ) -> dict:
         """Генерирай ГОЛЯМ проект на ЧАСТИ и слей в един график.
 
@@ -2246,8 +2257,10 @@ class AIProcessor:
         else:
             status = "approved"
 
+        tender = self.tender_report(all_text, merged["tasks"], intake)
         export = self._export_decision(status, validation, {},
-                                       merged_duration_report, citation_report)
+                                       merged_duration_report, citation_report,
+                                       tender)
         # Staging блокерите винаги надделяват — непълен/недоказан не се експортира.
         if staging_blockers:
             export = {"exportable": False, "policy": export["policy"],
@@ -2256,6 +2269,7 @@ class AIProcessor:
         return {
             "status": status,
             "ai_status": status,
+            "tender_report": tender,
             "staged": True,
             "parts": parts_info,
             "repair_rounds": repair_rounds,
@@ -2818,6 +2832,7 @@ class AIProcessor:
     def _export_decision(
         status: str, validation: dict, correction_report: dict,
         duration_report: dict, citation_report: dict | None = None,
+        tender_report: dict | None = None,
     ) -> dict:
         """Реши дали графикът е готов за ЕКСПОРТ — не само дали е валиден.
 
@@ -2843,6 +2858,14 @@ class AIProcessor:
         блокират.  Досега strict рекламираше доказани количества, а гледаше
         само продължителности.
 
+        08.09.2026: добавен е и `tender_report` — изискванията на ТЪРГА
+        (`tender_requirements`).  Дотук гейтът мереше графика срещу
+        количествата и нормите, тоест срещу СЕБЕ СИ.  По тръжна процедура
+        обаче отстраняват по друго: липсващи етапи, липсващи дни за лошо
+        време, изпитване в грешен ред спрямо цитирана наредба.  Всяко от
+        тези е БЕЗУПРЕЧНО по Σ = КСС и пак вади офертата от играта.
+        Fail-closed: непроверен регистър се брои за непокрити изисквания.
+
         Detерминистично валиден е ПРЕДПОСТАВКА: невалиден график не се
         експортира при никоя политика.
         """
@@ -2850,10 +2873,19 @@ class AIProcessor:
         if policy not in {"strict", "provisional", "lenient"}:
             policy = "provisional"
 
+        # Тръжните причини се смятат ПЪРВИ и вървят с ВСЕКИ отказ.
+        #
+        # Ранните връщания по-долу иначе късат изхода: график, който е и
+        # `needs_human_review`, и без ЕТАПИ, показваше само първото.  Човекът
+        # поправя него, генерира наново — и чак тогава научава за второто.
+        # При тръжен срок това е един изгубен ден на всяко откритие.
+        tender_blockers = AIProcessor._tender_blockers(tender_report)
+
         # Невалиден → никога.
         if not validation.get("valid"):
             return {"exportable": False, "policy": policy,
-                    "blockers": ["графикът не минава детерминистичната проверка"]}
+                    "blockers": ["графикът не минава детерминистичната проверка"]
+                                + tender_blockers}
 
         # ALLOWLIST на статуса — само одобрен минава.
         if status not in AIProcessor.EXPORTABLE_STATUSES:
@@ -2864,7 +2896,8 @@ class AIProcessor:
                           "— графикът не е одобрен")
             else:
                 reason = f"графикът не е одобрен (статус '{status}')"
-            return {"exportable": False, "policy": policy, "blockers": [reason]}
+            return {"exportable": False, "policy": policy,
+                    "blockers": [reason] + tender_blockers}
 
         # Оттук нататък статусът е 'approved' и графикът е валиден.
         blockers: list[str] = []
@@ -2914,12 +2947,72 @@ class AIProcessor:
                 "произходът на количествата не е проверен "
                 f"({'липсва КСС индекс' if reason == 'no_boq_index' else 'грешка при проверката' if reason == 'exception' else reason})")
 
+        # ТРЪЖНИТЕ ИЗИСКВАНИЯ — основанията за отстраняване (сметнати по-горе).
+        blockers.extend(tender_blockers)
+
         if policy == "strict":
             exportable = not blockers              # само чист, доказан график
         else:  # provisional / lenient — одобрен график минава, с предупреждения
             exportable = True
 
         return {"exportable": exportable, "policy": policy, "blockers": blockers}
+
+    @staticmethod
+    def tender_report(all_text: str, tasks: list[dict], intake: Any = None) -> dict:
+        """Оцени графика срещу изискванията на търга.
+
+        Обвивка около `tender_requirements.evaluate`, която НЕ хвърля: гейтът
+        не бива да сваля генерирането.  При грешка връща непроверен отчет —
+        което си е блокер, но с назована причина.
+        """
+        try:
+            from src.tender_requirements import evaluate
+            return evaluate(all_text, tasks, intake).as_dict()
+        except Exception as exc:                       # noqa: BLE001
+            logger.exception("Проверката на тръжните изисквания се провали")
+            return {"checked": False, "error": f"грешка при проверката: {exc}",
+                    "can_proceed": False, "blocking": [], "warnings": [],
+                    "intake": {}, "verdicts": []}
+
+    @staticmethod
+    def _tender_blockers(tender_report: dict | None) -> list[str]:
+        """Пречките от регистъра на тръжните изисквания.
+
+        Три случая, и трите трябва да се ЧУВАТ:
+          * регистърът не е пускан → не знаем, значи не твърдим (fail-closed);
+          * регистърът е пускан и е гръмнал → същото, но с причината;
+          * има непокрити изисквания → всяко се изрежда поименно, защото
+            човекът трябва да поправи КОНКРЕТНОТО, не „нещо в графика".
+        """
+        if not tender_report:
+            return ["тръжните изисквания не са проверени (регистърът не е пускан)"]
+
+        if not tender_report.get("checked"):
+            причина = tender_report.get("error") or "неизвестна причина"
+            return [f"тръжните изисквания не са проверени ({причина})"]
+
+        blockers: list[str] = []
+
+        intake = tender_report.get("intake") or {}
+        слепи = intake.get("blind") or []
+        if слепи:
+            имена = ", ".join(str(b.get("name", "?")) for b in слепи[:3])
+            blockers.append(
+                f"{len(слепи)} документа не са прочетени ({имена}"
+                f"{' и др.' if len(слепи) > 3 else ''}) — "
+                "изискване в тях би останало невидимо")
+        elif not intake.get("checked", True):
+            blockers.append("обхватът на прочетената документация не е проверен")
+
+        for item in tender_report.get("blocking") or []:
+            заглавие = item.get("title", item.get("key", "?"))
+            присъда = item.get("verdict", "")
+            detail = item.get("detail", "")
+            blockers.append(
+                f"тръжно изискване „{заглавие}“ — {присъда}"
+                + (f": {detail}" if detail else ""))
+
+        return blockers
 
     @staticmethod
     def schedule_hash(schedule: Any) -> str:

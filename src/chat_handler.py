@@ -19,6 +19,8 @@ from src.deadline import DeadlineExceeded, attempt_timeout, run_with_deadline
 from src.prompt_safety import format_injection_warnings
 from src.self_evolution import DISABLED_MESSAGE as EVOLUTION_DISABLED_MESSAGE
 from src.self_evolution import is_enabled as evolution_enabled
+from src.tender_intake import apply_truncation, format_intake_report, scan_documents
+from src.tender_requirements import format_report as format_tender_report
 
 if TYPE_CHECKING:
     from src.ai_processor import AIProcessor
@@ -476,9 +478,94 @@ class ChatHandler:
             logger.debug("Не мога да определя приоритетни документи: %s", exc)
             return []
 
+    # ------------------------------------------------------------------
+    # Тръжен гейт (08.09.2026)
+    # ------------------------------------------------------------------
+
+    #: Фразата, с която човек поема отговорност за непрочетена документация.
+    ОТМЯНА_НА_ОБХВАТА = "продължи въпреки непрочетените"
+
+    def _intake(self):
+        """Обхватът на четенето — кои файлове са стигнали до анализа.
+
+        Не се кешира: човекът може да разархивира или да конвертира между
+        два опита, и тогава отчетът трябва да е новият, не запомненият.
+        """
+        base = getattr(self.files, "base_path", None) if self.files else None
+        return scan_documents(base)
+
+    def _intake_gate(self, message: str) -> tuple[Any, dict | None]:
+        """Спри генерирането, ако част от документацията не е прочетена.
+
+        ЗАЩО спира, вместо да предупреждава: гейтът за изисквания търси
+        всяка точка В ТЕКСТА.  Ако един документ не е прочетен, „не го
+        намирам" престава да значи „търгът не го иска" — а точно това
+        разграничение решава дали ще ни отстранят.  Виж Попица: клаузата
+        за удължаване на срока стоеше в проекта на договор, тоест в .doc,
+        който приложението изобщо не поглеждаше.
+
+        Returns:
+            (отчет за обхвата, отговор-блокер или None ако може да се върви).
+        """
+        intake = self._intake()
+        if intake.complete:
+            return intake, None
+
+        if self.ОТМЯНА_НА_ОБХВАТА in (message or "").lower():
+            logger.warning(
+                "Обхватът е отменен от потребителя: %d непрочетени файла (%s)",
+                len(intake.blind_entries),
+                ", ".join(e.name for e in intake.blind_entries),
+            )
+            return intake, None
+
+        lines = format_intake_report(intake)
+        lines += [
+            "",
+            "Ако знаете, че тези файлове не съдържат изисквания, напишете "
+            f"**„{self.ОТМЯНА_НА_ОБХВАТА}“** и продължавам — но решението "
+            "остава ваше и се записва.",
+        ]
+        return intake, {
+            "response": "\n".join(lines),
+            "schedule_updated": False,
+            "schedule_data": None,
+            "correction_info": None,
+            "intent": "generate_schedule",
+            "model_used": "none",
+            "intake_report": intake.as_dict(),
+        }
+
+    @staticmethod
+    def _format_tender_report(gen_result: dict) -> list[str]:
+        """Изискванията на търга — в същия отчет като валидацията."""
+        report = gen_result.get("tender_report")
+        if not report:
+            return []
+        try:
+            from src.tender_requirements import TenderReport, ItemVerdict, Citation
+
+            verdicts = [
+                ItemVerdict(
+                    v.get("key", ""), v.get("title", ""), v.get("категория", ""),
+                    v.get("severity", ""), v.get("verdict", ""),
+                    Citation(v["citation"], "", "") if v.get("citation") else None,
+                    v.get("detail", ""), v.get("нужен_отговор", ""),
+                )
+                for v in report.get("verdicts", [])
+            ]
+            restored = TenderReport(
+                verdicts=verdicts, checked=bool(report.get("checked")),
+                error=str(report.get("error", "")), intake=report.get("intake") or {},
+            )
+            return format_tender_report(restored)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Тръжният отчет не се форматира: %s", exc)
+            return []
+
     def _try_package_generation(
         self, analysis, boq_index, *, num_teams: int, locations, progress,
-        segments=None,
+        segments=None, all_text: str = "", intake=None,
     ):
         """Пакетният път (2026-08-07) — устройството на човешкия еталон.
 
@@ -524,7 +611,8 @@ class ChatHandler:
                         analysis, boq_index,
                         num_teams=max(int(num_teams or 1), 1),
                         locations=locations, segments=segments,
-                        progress_callback=напредък, feedback=_вр),
+                        progress_callback=напредък, feedback=_вр,
+                        all_text=all_text, intake=intake),
                     срок, progress=progress, name=f"пакетна генерация, опит {опит}")
             except DeadlineExceeded:
                 logger.warning("Пакетната генерация, опит %d: изтече срокът от "
@@ -1116,12 +1204,19 @@ class ChatHandler:
                 "model_used": "none",
             }
 
+        # Step 0: ОБХВАТЪТ НА ЧЕТЕНЕТО — преди да се хвърлят токени по
+        # документация, за която не знаем дали е цялата.
+        intake, блокер = self._intake_gate(message)
+        if блокер is not None:
+            return блокер
+
         # Step 1: Analyze documents
         self._progress(0.10, "Анализ на документите...")
         # BACKLOG т.2: задължителните документи (КСС) излизат ПЪРВИ, за да не
         # отпаднат при отрязване само защото са по-назад по азбучен ред.
         all_text = self.files.get_all_text(priority=self._required_files()) if self.files else ""
         analysis = self.ai.analyze_documents(converted_files, all_text=all_text)
+        intake = apply_truncation(intake, analysis.get("truncation"))
 
         if analysis.get("status") == "error":
             return {
@@ -1249,7 +1344,8 @@ class ChatHandler:
         _packaged = self._try_package_generation(
             analysis, _boq, num_teams=1,
             locations=situation_locations or None,
-            segments=situation_segments or None, progress=_progress)
+            segments=situation_segments or None, progress=_progress,
+            all_text=all_text, intake=intake)
 
         if _packaged is not None:
             gen_result = _packaged
@@ -1267,7 +1363,7 @@ class ChatHandler:
                         analysis, project_type, напредък,
                         all_text=all_text, boq_index=_boq,
                         extra_locations=situation_locations or None,
-                        sequence_constraints=_seq,
+                        sequence_constraints=_seq, intake=intake,
                     )
             else:
                 def _работа(напредък, *, _seq=_последователности):
@@ -1276,7 +1372,7 @@ class ChatHandler:
                         all_text=all_text,
                         extra_locations=situation_locations or None,
                         sequence_constraints=_seq,
-                        boq_index=_boq,
+                        boq_index=_boq, intake=intake,
                     )
 
             try:
@@ -1366,6 +1462,7 @@ class ChatHandler:
         response_parts.extend(self._format_generation_repairs(gen_result))
         response_parts.extend(self._format_duration_report(gen_result))
         response_parts.extend(self._format_validation_report(gen_result))
+        response_parts.extend(self._format_tender_report(gen_result))
         response_parts.extend(
             format_injection_warnings(gen_result.get("injection_findings") or [])
         )
@@ -1644,8 +1741,21 @@ class ChatHandler:
         _mod_status = _ctrl_status if _valid else (
             "invalid" if not validation.get("valid") else _ctrl_status
         )
+        # Тръжният регистър се ПРЕСМЯТА НАНОВО след промяна.  Промяната може
+        # точно толкова лесно да махне изискван ред („махни престоите за лошо
+        # време"), колкото и да го добави — а стар отчет върху нов график е
+        # по-лош от никакъв.
+        # Мери се `modified_tasks` — НОВИЯТ график.  `self.current_schedule`
+        # още държи стария (сменя се по-долу, само ако промяната мине), а
+        # проверка на стария график е точно измамната отметка, срещу която е
+        # целият този гейт.
+        _tender = self.ai.tender_report(
+            self.files.get_all_text() if self.files else "",
+            modified_tasks,
+            self._intake(),
+        ) if self.ai else None
         export_decision = AIProcessor._export_decision(
-            _mod_status, validation, {}, duration_report, _citation_report
+            _mod_status, validation, {}, duration_report, _citation_report, _tender
         )
 
         if _valid:
@@ -1728,12 +1838,14 @@ class ChatHandler:
 
         response_parts.extend(self._format_duration_report({"duration_report": duration_report}))
         response_parts.extend(self._format_validation_report({"validation": validation}))
+        response_parts.extend(self._format_tender_report({"tender_report": _tender}))
 
         return {
             "response": "\n".join(response_parts),
             "schedule_updated": _valid,
             "schedule_data": self.current_schedule,
             "validation": validation,
+            "tender_report": _tender,
             "export": {"exportable": export_decision["exportable"],
                        "export_blockers": export_decision["blockers"],
                        "export_policy": export_decision["policy"]},
@@ -2468,9 +2580,11 @@ class ChatHandler:
         _sheets = {(getattr(getattr(r, "source", None), "document", ""),
                     getattr(getattr(r, "source", None), "sheet", ""))
                    for r in _boq if getattr(r, "quantity", None) is not None}
+        _intake = self._intake()
         _packaged = self._try_package_generation(
             analysis, _boq, num_teams=num_teams,
-            locations=situation_locations or None, progress=_progress)
+            locations=situation_locations or None, progress=_progress,
+            all_text=all_text, intake=_intake)
 
         if _packaged is not None:
             gen_result = _packaged
@@ -2480,7 +2594,7 @@ class ChatHandler:
                 analysis, project_type, _progress,
                 all_text=all_text, boq_index=_boq, num_teams=num_teams,
                 extra_locations=situation_locations or None,
-                sequence_constraints=sequence_constraints,
+                sequence_constraints=sequence_constraints, intake=_intake,
             )
         else:
             gen_result = self.ai.generate_schedule(
@@ -2489,7 +2603,7 @@ class ChatHandler:
                 extra_locations=situation_locations or None,
                 sequence_constraints=sequence_constraints,
                 boq_index=_boq,
-                num_teams=num_teams,
+                num_teams=num_teams, intake=_intake,
             )
 
         status = gen_result.get("status", "error")
@@ -2536,6 +2650,7 @@ class ChatHandler:
         response_parts.extend(self._format_generation_repairs(gen_result))
         response_parts.extend(self._format_duration_report(gen_result))
         response_parts.extend(self._format_validation_report(gen_result))
+        response_parts.extend(self._format_tender_report(gen_result))
         response_parts.extend(
             format_injection_warnings(gen_result.get("injection_findings") or [])
         )

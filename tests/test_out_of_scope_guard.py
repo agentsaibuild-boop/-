@@ -22,6 +22,7 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.chat_handler import ChatHandler
+from src.tender_intake import DocumentEntry, IntakeReport, ПРОЧЕТЕН
 
 
 # ---------------------------------------------------------------------------
@@ -72,6 +73,15 @@ def _handler() -> ChatHandler:
     mock_ai.router = MagicMock()          # truthy — passes the "AI не е инициализиран" guard
     mock_ai._validate_json_inputs.return_value = None  # no exception = valid
     handler.ai = mock_ai
+
+    # Тръжният гейт (08.09.2026) спира генерирането, докато цялата
+    # документация не е прочетена.  Тук папката е измислена, тоест обхватът
+    # е непроверим — а тестът е за out_of_scope, не за обхвата.  Затова
+    # обхватът се подава чист; неговите собствени тестове са в
+    # `test_tender_intake` и `test_export_policy`.
+    handler._intake = lambda: IntakeReport(entries=[
+        DocumentEntry("КСС.xlsx", "КСС.xlsx", ".xlsx", 1.0, ПРОЧЕТЕН)
+    ])
 
     return handler
 

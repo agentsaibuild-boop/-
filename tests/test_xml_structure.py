@@ -11,6 +11,7 @@ XML файлът ще бъде невалиден за MS Project (грешна 
 from __future__ import annotations
 
 import sys
+import pytest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -149,12 +150,16 @@ def test_predecessor_link_fs_no_lag():
 
 
 def test_predecessor_link_ss_with_lag():
-    """SS+30 → Type=2, LinkLag=30×480×10=144000.
+    """SS+30 → Type=3, LinkLag=30×480×10=144000.
 
-    Одит 2026-07-23 (round-trip): този тест твърдеше Type=3, което е SF по
-    MSPDI схемата (0=FF, 1=FS, 2=SS, 3=SF).  Тоест и кодът, и тестът бяха
-    сгрешени по един и същи начин — тестът потвърждаваше дефекта, вместо да
-    го хване.  Всяка SS връзка влизаше в MS Project като Start-to-Finish.
+    Официалното кодиране, еднакво в MSPDI и в `PjTaskLinkType`:
+    **0=FF · 1=FS · 2=SF · 3=SS.**
+
+    История: одит 2026-07-23 „поправи" теста на Type=2 с обяснение, че това
+    е SS — грешно.  И кодът, и тестът бяха сгрешени по един и същи начин,
+    тоест тестът потвърждаваше дефекта, вместо да го хване, а всяка SS
+    връзка влизаше в MS Project като Start-to-Finish.  Поправено 11.09.2026
+    и потвърдено емпирично по датите през MS Project.
     """
     task = {"id": "t2", "name": "Т2", "dependencies": ["t1"],
             "dependency_type": "SS", "lag_days": 30}
@@ -163,18 +168,18 @@ def test_predecessor_link_ss_with_lag():
     _add_predecessor_links(task_elem, task, uid_map)
     pred = task_elem.find("PredecessorLink")
     assert pred is not None
-    assert pred.find("Type").text == "2"       # SS по MSPDI схемата
+    assert pred.find("Type").text == "3"
     expected_lag = str(30 * MINUTES_PER_DAY * LINK_LAG_FACTOR)  # 144000
     assert pred.find("LinkLag").text == expected_lag
 
 
-def test_predecessor_link_sf_is_type_three():
-    """Другата половина на размяната — SF трябва да е 3, не 2."""
+def test_predecessor_link_sf_is_type_two():
+    """Другата половина: SF = 2 по схемата, не 3."""
     task = {"id": "t2", "name": "Т2", "dependencies": ["t1"],
             "dependency_type": "SF"}
     task_elem = ET.Element("Task")
     _add_predecessor_links(task_elem, task, {"t1": 1, "t2": 2})
-    assert task_elem.find("PredecessorLink").find("Type").text == "3"
+    assert task_elem.find("PredecessorLink").find("Type").text == "2"
 
 
 def test_predecessor_link_ff():
@@ -457,3 +462,60 @@ if __name__ == "__main__":
         except Exception as exc:
             print(f"  ERROR {t.__name__}: {exc}")
     print(f"\n{passed}/{len(tests)} passed")
+
+
+# ===================================================================
+# Кодовете на връзките срещу ОФИЦИАЛНАТА схема
+# ===================================================================
+
+#: Стойностите са ФИКСИРАНИ ОТ СХЕМАТА, не взети от картата, която се тества.
+#: Еднакви са в MSPDI XML и в обектния модел на MS Project (PjTaskLinkType):
+#: https://learn.microsoft.com/en-us/office-project/xml-data-interchange/
+#:     type-element-multiple-parents
+#: https://learn.microsoft.com/en-us/office/vba/api/project.pjtasklinktype
+ОФИЦИАЛНИ_КОДОВЕ = {"FF": "0", "FS": "1", "SF": "2", "SS": "3"}
+
+
+@pytest.mark.parametrize("тип,код", sorted(ОФИЦИАЛНИ_КОДОВЕ.items()))
+def test_link_type_codes_match_the_official_schema(тип, код):
+    """И четирите типа, зададени като СТРУКТУРИРАН запис.
+
+    FAILURE означава: MS Project ще прочете друга зависимост от тази, която
+    графикът описва.  Размяна на SS и SF превръща „изкоп SS+1 полагане" в
+    Start-to-Finish — безсмислено технологично — и Project пренарежда по нея.
+    """
+    task = {"id": "t2", "name": "Т2",
+            "dependencies": [{"predecessor_id": "t1", "type": тип, "lag": 0}]}
+    task_elem = ET.Element("Task")
+    _add_predecessor_links(task_elem, task, {"t1": 1, "t2": 2})
+    assert task_elem.findtext("PredecessorLink/Type") == код
+
+
+@pytest.mark.parametrize("тип,код", sorted(ОФИЦИАЛНИ_КОДОВЕ.items()))
+def test_annotated_string_dependencies_use_the_official_codes(тип, код):
+    """Анотирани низове — „A (SS+5)", „A (SF-3)".  Плюс знака на лага."""
+    for лаг in (5, -3):
+        знак = "+" if лаг > 0 else "-"
+        task = {"id": "t2", "name": "Т2",
+                "dependencies": [f"t1 ({тип}{знак}{abs(лаг)})"]}
+        task_elem = ET.Element("Task")
+        _add_predecessor_links(task_elem, task, {"t1": 1, "t2": 2})
+        assert task_elem.findtext("PredecessorLink/Type") == код, (
+            f"{тип} с лаг {лаг} даде грешен код")
+        очакван = str(лаг * MINUTES_PER_DAY * LINK_LAG_FACTOR)
+        assert task_elem.findtext("PredecessorLink/LinkLag") == очакван
+
+
+def test_import_and_export_agree_with_the_schema_not_just_each_other():
+    """Round-trip НЕ доказва семантика — две огледални грешки се съгласуват.
+
+    Точно това пропусна одитът от 23.07.2026: `export_xml` и `import_xml`
+    носеха огледално разменени карти, round-trip минаваше, а MS Project
+    четеше друга зависимост.  Затова тук всяка посока се сверява срещу
+    СХЕМАТА поотделно.
+    """
+    from src.export_xml import _DEPENDENCY_TYPE_MAP
+    from src.import_xml import _TYPE_BY_CODE
+
+    assert _DEPENDENCY_TYPE_MAP == ОФИЦИАЛНИ_КОДОВЕ
+    assert _TYPE_BY_CODE == {к: т for т, к in ОФИЦИАЛНИ_КОДОВЕ.items()}

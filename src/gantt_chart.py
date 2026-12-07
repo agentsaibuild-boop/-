@@ -3,9 +3,23 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import plotly.graph_objects as go
+# plotly се внася ЛЕНИВО.  Трите помощни функции тук (`day_to_date`,
+# `get_type_label`, `generate_demo_schedule`) нямат нужда от него, но
+# `schedule_builder` ги внася, а `export_xml` внася `schedule_builder` —
+# тоест износът на XML влачеше чертожна библиотека.  В чиста среда пакетът за
+# одитора гърмеше с `No module named 'plotly'`, без изобщо да чертае нищо
+# (одит 11.09.2026).
+if TYPE_CHECKING:                      # само за типовите анотации
+    import plotly.graph_objects as go
+
+
+def _go():
+    """plotly, внесен при първа нужда."""
+    import plotly.graph_objects as go
+    return go
+
 
 from src.constants import COLOR_PALETTE as COLOR_MAP, CRITICAL_PATH_COLOR, CRITICAL_PATH_BORDER, TYPE_LABELS  # noqa: F401
 
@@ -125,7 +139,7 @@ def create_gantt_chart(
     display.sort(key=lambda t: (t.get("start_day", 0), t.get("end_day", 0)))
 
     if not display:
-        fig = go.Figure()
+        fig = _go().Figure()
         fig.update_layout(
             title="Няма дейности за показване",
             height=300,
@@ -147,7 +161,7 @@ def create_gantt_chart(
         else:
             y_labels.append(name)
 
-    fig = go.Figure()
+    fig = _go().Figure()
 
     # ── BARS ──────────────────────────────────────────────────────────────
     for idx, task in enumerate(display):
@@ -205,7 +219,7 @@ def create_gantt_chart(
 
         bar_width = 0.5 if is_sub else 0.78
 
-        fig.add_trace(go.Bar(
+        fig.add_trace(_go().Bar(
             y=[y_labels[idx]],
             x=[duration_ms],
             base=[start_dt],
@@ -285,7 +299,7 @@ def create_gantt_chart(
         if ms_x:
             show_ms_legend = "milestones" not in legend_added
             legend_added.add("milestones")
-            fig.add_trace(go.Scatter(
+            fig.add_trace(_go().Scatter(
                 x=ms_x,
                 y=ms_y,
                 mode="markers+text",

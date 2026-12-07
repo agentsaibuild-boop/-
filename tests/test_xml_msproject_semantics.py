@@ -20,6 +20,8 @@ FAILURE означава: файлът, който получава възлож
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -194,9 +196,23 @@ def test_five_day_calendar_handles_weekend_project_start():
     assert _working_day_to_date(saturday, 1, "5-day") == datetime(2026, 8, 10)
 
 
-def test_day_index_below_one_is_clamped():
+def test_day_zero_is_the_day_before_the_term_starts():
+    """Ден 0 е ЗАКОНЕН индекс, не боклук на входа.
+
+    При инженеринг срокът за проектиране тече „от датата, СЛЕДВАЩА“ датата на
+    получаване на възлагателното писмо.  Тоест писмото е нулева точка и стои
+    един ден ПРЕДИ ден 1.  Докато ден 0 се клампаше до ден 1, писмото лягаше
+    върху първия работен ден и графикът губеше един ден в самото начало
+    (Лом, 10.09.2026).
+    """
     start = datetime(2026, 8, 3)
-    assert _working_day_to_date(start, 0, "7-day") == start
+    assert _working_day_to_date(start, 0, "7-day") == datetime(2026, 8, 2)
+
+
+def test_negative_day_index_is_still_clamped():
+    """Отрицателен индекс си остава невалиден вход и се клампа до ден 0."""
+    start = datetime(2026, 8, 3)
+    assert _working_day_to_date(start, -5, "7-day") == datetime(2026, 8, 2)
 
 
 def test_five_day_export_does_not_place_tasks_on_weekends():
@@ -431,3 +447,173 @@ def test_leaf_task_dates_are_untouched_by_rollup():
 
     assert task.findtext(f"{NS}Start")[:10] == "2026-06-03"
     assert task.findtext(f"{NS}Finish")[:10] == "2026-06-07"
+
+
+def test_custom_field_ids_match_msproject():
+    """Номерата на потребителските полета НЕ вървят през 3 след Number1.
+
+    Сверени с `FieldNameToFieldConstant` на самия MS Project (11.09.2026).
+    Кодът допускаше стъпка 3 навсякъде; вярно е САМО за Text1–Text6 и
+    Number1.  Заради грешните номера пространствените полета (улица, възли,
+    пикетаж, запис) се пишеха в НЕСЪЩЕСТВУВАЩИ полета и MS Project ги
+    пренебрегваше мълчаливо — дефект, видим само при отваряне на файла.
+    """
+    from src import export_xml as ex
+
+    очаквани = {
+        "FIELD_ID_TEXT1": "188743731", "FIELD_ID_TEXT2": "188743734",
+        "FIELD_ID_TEXT3": "188743737", "FIELD_ID_TEXT4": "188743740",
+        "FIELD_ID_TEXT5": "188743743", "FIELD_ID_TEXT6": "188743746",
+        # оттук стъпката е 1, не 3
+        "FIELD_ID_TEXT7": "188743747", "FIELD_ID_TEXT8": "188743748",
+        "FIELD_ID_TEXT9": "188743749", "FIELD_ID_TEXT10": "188743750",
+        "FIELD_ID_TEXT11": "188743997",
+        "FIELD_ID_NUMBER1": "188743767", "FIELD_ID_NUMBER2": "188743768",
+        "FIELD_ID_NUMBER3": "188743769", "FIELD_ID_NUMBER4": "188743770",
+        "FIELD_ID_NUMBER5": "188743771", "FIELD_ID_NUMBER6": "188743982",
+    }
+    for име, стойност in очаквани.items():
+        assert getattr(ex, име) == стойност, (
+            f"{име} се е разминало с MS Project — полето ще се пише в нищото")
+
+
+# ===================================================================
+# Износът не бива да дърпа тежки библиотеки
+# ===================================================================
+
+#: Скриптът, който се пуска в ОТДЕЛЕН процес с блокирани тежки библиотеки.
+#: Първо ДОКАЗВА блокера (нарочен `import pandas` трябва да бъде отхвърлен),
+#: после строи XML с две свързани задачи, работен и материален ресурс, и
+#: проверява ПОЛУЧЕНИЯ XML — не само липсата на изключение.
+_ПРОБА_БЕЗ_ТЕЖКИ = r'''
+import importlib.abc, sys, xml.etree.ElementTree as ET
+
+ТЕЖКИ = {"pandas", "plotly", "streamlit", "anthropic", "openai",
+         "numpy", "matplotlib"}
+
+
+class Блокер(importlib.abc.MetaPathFinder):
+    """`find_spec`, НЕ `find_module`: от Python 3.12 `find_module` на
+    meta_path finder изобщо не се вика и блокерът е безполезен."""
+
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in ТЕЖКИ:
+            raise ImportError("BLOCKED_FOR_AUDIT:" + name)
+        return None
+
+
+sys.meta_path.insert(0, Блокер())
+
+# 1. ДОКАЗАТЕЛСТВО ЗА БЛОКЕРА — без него тестът не значи нищо.
+try:
+    import pandas                                      # noqa: F401
+    raise SystemExit("ПРОВАЛ: блокерът пусна pandas")
+except ImportError as exc:
+    if "BLOCKED_FOR_AUDIT:pandas" not in str(exc):
+        raise SystemExit(f"ПРОВАЛ: pandas падна по друга причина: {exc}")
+
+# 2. Истинска работа: две СВЪРЗАНИ задачи (упражнява парсването на
+#    анотирана зависимост), работен ресурс с бройка и материал.
+from src.export_xml import _DEPENDENCY_TYPE_MAP, export_to_mspdi_xml
+
+график = [
+    {"id": "A", "name": "Изкоп", "duration": 3, "start_day": 1, "end_day": 3,
+     "resources": ["Общ работник"], "resource_units": {"Общ работник": 2.0}},
+    {"id": "B", "name": "Основа", "duration": 2, "start_day": 6, "end_day": 7,
+     "dependencies": ["A (SS+5)"], "resources": ["Общ работник"],
+     "materials": ["Трошен камък за пътна основа"]},
+]
+данни = export_to_mspdi_xml(график, "проба", start_date="2026-10-01")
+if not данни:
+    raise SystemExit("ПРОВАЛ: износът върна нищо")
+
+# 3. Проверява се СЪДЪРЖАНИЕТО на XML-а.
+NS = "{http://schemas.microsoft.com/project}"
+root = ET.fromstring(данни.decode("utf-8"))
+
+връзки = root.iter(f"{NS}PredecessorLink")
+първа = next(връзки, None)
+if първа is None:
+    raise SystemExit("ПРОВАЛ: зависимостта не е изнесена")
+# Сверява се срещу СОБСТВЕНАТА карта на износителя: тук се доказва, че
+# анотацията „(SS+5)" е РАЗПОЗНАТА, а не кой числов код е верният —
+# семантиката на кодовете е отделен въпрос и не е предмет на този тест.
+if първа.findtext(f"{NS}Type") != _DEPENDENCY_TYPE_MAP["SS"]:
+    raise SystemExit("ПРОВАЛ: „SS“ не е разпознато — парсването на "
+                     "зависимости е счупено")
+if първа.findtext(f"{NS}LinkLag") != str(5 * 4800):
+    raise SystemExit("ПРОВАЛ: лагът +5 не е изнесен")
+
+ресурси = {r.findtext(f"{NS}Name"): r for r in root.iter(f"{NS}Resource")
+           if r.findtext(f"{NS}Name")}
+работен = ресурси.get("Общ работник")
+материал = ресурси.get("Трошен камък за пътна основа")
+if работен is None or материал is None:
+    raise SystemExit(f"ПРОВАЛ: липсва ресурс: {sorted(ресурси)}")
+if работен.findtext(f"{NS}Type") != "1":
+    raise SystemExit("ПРОВАЛ: работният ресурс не е Type=1")
+if материал.findtext(f"{NS}Type") != "0":
+    raise SystemExit("ПРОВАЛ: материалът не е Type=0")
+# MaxUnits идва от config/resource_capacity.json — упражнява четенето му.
+if not работен.findtext(f"{NS}MaxUnits"):
+    raise SystemExit("ПРОВАЛ: наличността не е прочетена от config")
+if материал.findtext(f"{NS}MaxUnits") is not None:
+    raise SystemExit("ПРОВАЛ: материалът не бива да носи MaxUnits")
+
+print("OK")
+'''
+
+
+def _пусни_пробата(cwd: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-c", _ПРОБА_БЕЗ_ТЕЖКИ], cwd=str(cwd),
+        capture_output=True, text=True, encoding="utf-8", errors="replace")
+
+
+def test_export_does_not_need_heavy_libraries():
+    """Износът на XML работи при блокирани pandas, plotly, numpy и AI.
+
+    `export_xml` взимаше `parse_dependency_token` и четенето на наличността от
+    `schedule_builder`, който внася `pandas` на ниво модул — тоест износът на
+    един файл дърпаше цялата аналитична верига и в чиста среда гърмеше.
+
+    FAILURE означава: пакетът пак се е закачил за тежка зависимост и няма да
+    тръгне при външен проверяващ.
+    """
+    изход = _пусни_пробата(Path(__file__).parent.parent)
+    assert изход.returncode == 0 and "OK" in изход.stdout, (
+        f"износът се закачи за тежка библиотека или изнесе грешен XML:\n"
+        f"STDOUT: {изход.stdout[-600:]}\nSTDERR: {изход.stderr[-900:]}")
+
+
+def test_the_blocker_itself_catches_a_re_coupled_export(tmp_path):
+    """ОТРИЦАТЕЛНА КОНТРОЛА: върнатата зависимост ТРЯБВА да провали пробата.
+
+    Без нея „минава при блокирани библиотеки" не значи нищо: старият вариант
+    ползваше `find_module`, който от Python 3.12 изобщо не се вика, и същият
+    тест минаваше и върху ДЕФЕКТНИЯ износител.
+
+    FAILURE означава: проверката не може да открие закачане и следователно не
+    доказва нищо.
+    """
+    корен = Path(__file__).parent.parent
+    копие = tmp_path / "репо"
+    shutil.copytree(корен / "src", копие / "src")
+    shutil.copytree(корен / "config", копие / "config")
+
+    # Връщаме тежката зависимост на ниво модул — точно дефектът, който беше.
+    примитиви = копие / "src" / "schedule_primitives.py"
+    редове = примитиви.read_text(encoding="utf-8").splitlines(keepends=True)
+    # Вмъква се СЛЕД `from __future__ import annotations`: преди него е
+    # SyntaxError, а тогава провалът идва от друго и не доказва нищо.
+    място = next(i for i, ред in enumerate(редове)
+                 if ред.startswith("from __future__")) + 1
+    редове.insert(място, "import pandas as pd  # нарочно върнато\n")
+    примитиви.write_text("".join(редове), encoding="utf-8")
+
+    изход = _пусни_пробата(копие)
+    assert изход.returncode != 0, (
+        "пробата МИНА върху нарочно закачен износител — значи не проверява "
+        f"нищо:\nSTDOUT: {изход.stdout[-400:]}")
+    assert "BLOCKED_FOR_AUDIT:pandas" in (изход.stderr + изход.stdout), (
+        f"провалът дойде от друго, не от блокера:\n{изход.stderr[-600:]}")

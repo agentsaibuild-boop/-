@@ -298,3 +298,38 @@ class TestPullIn:
         резултат = ScheduleBuilder().level_resources(задачи, pull_in=True)
 
         assert резултат["schedule"][0]["start_day"] == 30
+
+
+def test_team_can_be_excluded_from_resources():
+    """`team_as_resource=False` маха етикета на фронта от РЕСУРСИТЕ.
+
+    Фронтът по подразбиране е ресурс, защото при ВиК обектите носи обявена
+    наличност и ограничава едновременната работа.  Но когато задачата вече
+    носи истински състав по бройки, етикетът само се удвоява: пише се и в
+    поле Text3, а като работен ресурс натрупва ФИКТИВЕН Work и подува
+    диаграмата на работната ръка (одит 11.09.2026).
+    """
+    import xml.etree.ElementTree as ET
+
+    from src.export_xml import export_to_mspdi_xml
+
+    общо = {"id": "A", "name": "Изкоп", "duration": 2, "start_day": 1,
+            "end_day": 2, "dependencies": [], "team": "Екип 1",
+            "resources": ["Багер универсален"]}
+    ns = "{http://schemas.microsoft.com/project}"
+
+    със_фронт = ET.fromstring(export_to_mspdi_xml(общо, "Тест").decode()
+                              if False else
+                              export_to_mspdi_xml([общо], "Тест").decode())
+    имена = {r.findtext(f"{ns}Name") for r in със_фронт.iter(f"{ns}Resource")}
+    assert "Екип 1" in имена
+
+    без = ET.fromstring(export_to_mspdi_xml(
+        [{**общо, "team_as_resource": False}], "Тест").decode())
+    имена_без = {r.findtext(f"{ns}Name") for r in без.iter(f"{ns}Resource")}
+    assert "Екип 1" not in имена_без
+    assert "Багер универсален" in имена_без
+
+    # Етикетът пак се вижда в поле Text3 — само че не като ресурс.
+    текстове = {ea.findtext(f"{ns}Value") for ea in без.iter(f"{ns}ExtendedAttribute")}
+    assert "Екип 1" in текстове

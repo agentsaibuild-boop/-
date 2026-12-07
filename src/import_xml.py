@@ -38,8 +38,11 @@ logger = logging.getLogger(__name__)
 _NS = f"{{{NAMESPACE}}}"
 _DURATION_RE = re.compile(r"PT(\d+)H(\d+)M(\d+)S")
 
-# Обратно на _DEPENDENCY_TYPE_MAP в export_xml
-_TYPE_BY_CODE = {"0": "FF", "1": "FS", "2": "SS", "3": "SF"}
+# Обратно на _DEPENDENCY_TYPE_MAP в export_xml.  Кодовете са от схемата на
+# MSPDI, не от нашата карта: 2 = Start-to-Finish, 3 = Start-to-Start.
+# Дотук тази карта беше огледално сгрешена заедно с износа, затова
+# round-trip минаваше и грешката оставаше невидима.
+_TYPE_BY_CODE = {"0": "FF", "1": "FS", "2": "SF", "3": "SS"}
 
 
 def _text(elem: ET.Element, tag: str) -> str:

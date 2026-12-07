@@ -39,14 +39,21 @@ def _dur(unresolved: int = 0) -> dict:
 _CLEAN_CITE = {"checked": True, "mismatch": 0, "unknown_ref": 0,
                "uncited": 0, "verified": 0}
 
+# Чист тръжен регистър по подразбиране (08.09.2026).  Същата причина като по-
+# горе: без него strict блокира всеки тест заради fail-closed „тръжните
+# изисквания не са проверени".  Тестовете ЗА тръжния гейт подават свой.
+_CLEAN_TENDER = {"checked": True, "can_proceed": True, "blocking": [],
+                 "warnings": [], "intake": {"checked": True, "blind": []}}
+
 
 def _decide(status, validation, policy, unresolved=0, monkeypatch=None,
-            citation=None):
+            citation=None, tender=None):
     if monkeypatch is not None:
         monkeypatch.setenv("EXPORT_POLICY", policy)
     return AIProcessor._export_decision(
         status, validation, {}, _dur(unresolved),
-        _CLEAN_CITE if citation is None else citation)
+        _CLEAN_CITE if citation is None else citation,
+        _CLEAN_TENDER if tender is None else tender)
 
 
 # ===================================================================
@@ -204,7 +211,7 @@ def test_strict_blocks_on_provenance_exception(monkeypatch):
 def test_strict_allows_clean_citations(monkeypatch):
     monkeypatch.setenv("EXPORT_POLICY", "strict")
     result = AIProcessor._export_decision(
-        "approved", VALID, {}, _dur(0), _cite(verified=5))
+        "approved", VALID, {}, _dur(0), _cite(verified=5), _CLEAN_TENDER)
     assert result["exportable"] is True
 
 
@@ -281,3 +288,112 @@ def test_provisional_reports_uncovered_but_still_exports(monkeypatch):
     result = AIProcessor._export_decision("approved", VALID, {}, _dur(0), cite)
     assert result["exportable"] is True
     assert result["blockers"]
+
+
+# ===================================================================
+# 08.09.2026 — ТРЪЖНИТЕ ИЗИСКВАНИЯ влизат в gate-а
+#
+# Дотук гейтът мереше графика срещу количествата и нормите, тоест срещу
+# себе си.  Отстраняват по друго: липсващи етапи, липсващи дни за лошо
+# време, изпитване в грешен ред спрямо цитирана наредба.  Всяко от тях е
+# безупречно по Σ = КСС.
+# ===================================================================
+
+def _tender(*, checked=True, blocking=(), blind=(), error=""):
+    return {
+        "checked": checked,
+        "error": error,
+        "can_proceed": checked and not blocking and not blind,
+        "blocking": list(blocking),
+        "warnings": [],
+        "intake": {"checked": True, "blind": list(blind)},
+    }
+
+
+def test_непроверен_регистър_блокира_strict(monkeypatch):
+    """Fail-closed: непускан регистър не е чист регистър."""
+    monkeypatch.setenv("EXPORT_POLICY", "strict")
+    result = AIProcessor._export_decision("approved", VALID, {}, _dur(0), _CLEAN_CITE)
+    assert result["exportable"] is False
+    assert any("не са проверени" in b for b in result["blockers"])
+
+
+def test_непрочетен_документ_блокира_strict(monkeypatch):
+    """Файл, който не сме прочели, може да носи основанието за отстраняване."""
+    tender = _tender(blind=[{"name": "Проект на договор.doc"}])
+    result = _decide("approved", VALID, "strict", monkeypatch=monkeypatch, tender=tender)
+    assert result["exportable"] is False
+    assert any("Проект на договор.doc" in b for b in result["blockers"])
+
+
+def test_непокрито_изискване_блокира_strict(monkeypatch):
+    tender = _tender(blocking=[{
+        "key": "етапи", "title": "Дейностите са разделени по ЕТАПИ",
+        "verdict": "НАРУШЕНО", "detail": "в графика няма нито един ред „ЕТАП“",
+    }])
+    result = _decide("approved", VALID, "strict", monkeypatch=monkeypatch, tender=tender)
+    assert result["exportable"] is False
+    assert any("ЕТАПИ" in b for b in result["blockers"])
+
+
+def test_блокерът_назовава_изискването_поименно(monkeypatch):
+    """Човекът трябва да поправи КОНКРЕТНОТО, не „нещо в графика“."""
+    tender = _tender(blocking=[
+        {"key": "лошо_време", "title": "Дни за лошо време", "verdict": "НАРУШЕНО",
+         "detail": "нито една задача не отговаря"},
+        {"key": "шурфове", "title": "Шурфове", "verdict": "НАРУШЕНО", "detail": ""},
+    ])
+    result = _decide("approved", VALID, "strict", monkeypatch=monkeypatch, tender=tender)
+    blockers = " | ".join(result["blockers"])
+    assert "Дни за лошо време" in blockers
+    assert "Шурфове" in blockers
+
+
+def test_provisional_докладва_но_пуска(monkeypatch):
+    """provisional остава по-меко — но нарушението се ВИЖДА."""
+    tender = _tender(blocking=[{"key": "етапи", "title": "ЕТАПИ",
+                                "verdict": "НАРУШЕНО", "detail": ""}])
+    result = _decide("approved", VALID, "provisional", monkeypatch=monkeypatch,
+                     tender=tender)
+    assert result["exportable"] is True
+    assert result["blockers"]
+
+
+def test_чист_регистър_пуска_strict(monkeypatch):
+    result = _decide("approved", VALID, "strict", monkeypatch=monkeypatch,
+                     tender=_tender())
+    assert result["exportable"] is True
+    assert result["blockers"] == []
+
+
+def test_гръмнал_регистър_казва_причината(monkeypatch):
+    tender = _tender(checked=False, error="регистърът е празен")
+    result = _decide("approved", VALID, "strict", monkeypatch=monkeypatch, tender=tender)
+    assert result["exportable"] is False
+    assert any("празен" in b for b in result["blockers"])
+
+
+def test_отказът_по_статус_пак_изрежда_тръжните_причини(monkeypatch):
+    """Ранните връщания късаха изхода: график, който е и needs_human_review,
+    и без ЕТАПИ, показваше само първото.  Човекът поправяше него, генерираше
+    наново и чак тогава научаваше за второто — един изгубен ден на всяко
+    откритие, при тръжен срок."""
+    tender = _tender(blocking=[{"key": "етапи", "title": "ЕТАПИ",
+                                "verdict": "НАРУШЕНО", "detail": ""}])
+    result = _decide("needs_human_review", VALID, "strict",
+                     monkeypatch=monkeypatch, tender=tender)
+
+    assert result["exportable"] is False
+    blockers = " | ".join(result["blockers"])
+    assert "needs_human_review" in blockers
+    assert "ЕТАПИ" in blockers
+
+
+def test_невалидният_график_пак_изрежда_тръжните_причини(monkeypatch):
+    tender = _tender(blind=[{"name": "Договор.doc"}])
+    result = _decide("approved", INVALID, "strict",
+                     monkeypatch=monkeypatch, tender=tender)
+
+    blockers = " | ".join(result["blockers"])
+    assert "детерминистичната проверка" in blockers
+    assert "Договор.doc" in blockers
